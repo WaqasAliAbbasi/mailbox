@@ -1,0 +1,26 @@
+name: mailbox
+
+# One stateless container: no data, no volumes. Claude's access to /mcp is warden's (warden.go); iCloud is reached
+# over IMAP with an app-specific password, a new connection per tool call.
+services:
+  web:
+    image: ghcr.io/waqasaliabbasi/mailbox:${IMAGE_TAG}
+    # HUB_APP, IMAP_USERNAME and IMAP_PASSWORD, from secrets.enc.env.
+    secrets: true
+    environment:
+      PORT: 3000
+      # Must be the real HTTPS origin: /mcp under it is warden's resource URL for this app.
+      PUBLIC_URL: https://mailbox.waqasali.dev
+      # The OAuth server for /mcp. warden's RESOURCES lists https://mailbox.waqasali.dev/mcp.
+      WARDEN_URL: https://warden.waqasali.dev
+      # Dates in search results and messages are shown in this zone.
+      TIMEZONE: Asia/Hong_Kong
+      # A message up to 25 MB is held and parsed in memory: have the GC work harder before the limit kills it.
+      GOMEMLIMIT: 100MiB
+    user: "65532:65532"
+    read_only: true
+    routes:
+      # No admin-auth: a basic-auth 401 would hide mailbox's own 401 that sends Claude to warden.
+      - hosts: [mailbox.waqasali.dev]
+        port: 3000
+    mem_limit: 128m

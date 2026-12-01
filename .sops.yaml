@@ -1,0 +1,13 @@
+# Recipients for every encrypted file in this repo. Committed on purpose: it is
+# public-key material, and having it here is what makes `sops <file>` work with
+# no flags.
+#
+# The first is the laptop key that edits this file; the second is the hub key,
+# which decrypts it on the box at deploy (its public half is
+# hosts/hub/keys/hub.age.pub in the public hub repo). CI never decrypts it.
+# Changing either means `sops updatekeys secrets.enc.env`.
+creation_rules:
+  - path_regex: \.enc(\.env)?$
+    age: >-
+      age1ewmzgvcp5urdm29a6a967yta90e9dya00gt49gry57gg9h8huvcqlswzft,
+      age1s7dndqshekze2e56wuvvy5a8ddan3gav0quzujy72wgg07xanp4s5q7z0w

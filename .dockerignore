@@ -1,0 +1,5 @@
+.git*
+.github
+.claude
+*_test.go
+secrets.enc.env*

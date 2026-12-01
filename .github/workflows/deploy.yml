@@ -1,0 +1,37 @@
+name: deploy
+
+# Pushing to main deploys, via hub's reusable workflow (see hub's docs/new-project.md).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# hub's workflow has no concurrency control of its own; queue rather than race two `docker compose up`s.
+concurrency:
+  group: deploy-mailbox
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  deploy:
+    needs: test
+    uses: WaqasAliAbbasi/hub/.github/workflows/deploy.yml@main
+    with:
+      project: mailbox
+      host: mailbox.waqasali.dev
+      health-path: /health
+    # id-token: the OIDC token that logs in to the box's deploy door for this repo.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
