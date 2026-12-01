@@ -140,22 +140,38 @@ func TestRoutes(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("/mcp without a token: %d", rec.Code)
 	}
-	if got := rec.Header().Get("WWW-Authenticate"); !strings.Contains(got, "https://mailbox.example/.well-known/oauth-protected-resource/mcp") {
+	got := rec.Header().Get("WWW-Authenticate")
+	if !strings.Contains(got, "https://mailbox.example/.well-known/oauth-protected-resource/mcp") {
 		t.Fatalf("challenge doesn't point at the metadata: %q", got)
+	}
+	// Claude asks warden for exactly the challenge's scope: naming only mailbox:read would make every connection read-only.
+	if strings.Contains(got, "scope=") {
+		t.Fatalf("challenge names a scope: %q", got)
 	}
 	if rec.Header().Get("Content-Security-Policy") == "" {
 		t.Fatal("no security headers")
 	}
 
-	// A token for the right app without mailbox:read is refused before any tool runs.
+	// A token for the right app without mailbox:read is refused before any tool runs: a 401, so Claude connects again.
 	c := w.validClaims(time.Now())
 	c["scope"] = "mailbox:write"
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}"))
 	req.Header.Set("Authorization", "Bearer "+w.token(c))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
+	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("token without mailbox:read: %d", rec.Code)
+	}
+
+	// A token with both scopes reaches MCP.
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	req.Header.Set("Authorization", "Bearer "+w.token(w.validClaims(time.Now())))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "mail_search") {
+		t.Fatalf("valid token: %d %s", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -58,13 +59,22 @@ func routes(cfg *config, m *mailer, v *wardenVerifier) http.Handler {
 	mcpServer := newServer(m)
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	metadataURL := cfg.publicURL + "/.well-known/oauth-protected-resource/mcp"
-	requireToken := auth.RequireBearerToken(v.verify, &auth.RequireBearerTokenOptions{ResourceMetadataURL: metadataURL, Scopes: []string{"mailbox:read"}})
+	// No Scopes here: the SDK would name them in the 401's challenge, and Claude asks warden for exactly what the
+	// challenge names, so a "mailbox:read" challenge would leave every connection read-only. Without one, Claude asks
+	// for scopes_supported (both) and the owner sees both on warden's consent page. mailbox:read is required below.
+	requireToken := auth.RequireBearerToken(func(ctx context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
+		info, err := v.verify(ctx, token, r)
+		if err == nil && !slices.Contains(info.Scopes, scopeRead) {
+			return nil, auth.ErrInvalidToken
+		}
+		return info, err
+	}, &auth.RequireBearerTokenOptions{ResourceMetadataURL: metadataURL})
 
 	// RFC 9728: tells Claude that warden is where to get a token for /mcp.
 	metadata := auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
 		Resource:               cfg.resource,
 		AuthorizationServers:   []string{cfg.wardenURL},
-		ScopesSupported:        []string{"mailbox:read", "mailbox:write"},
+		ScopesSupported:        []string{scopeRead, scopeWrite},
 		BearerMethodsSupported: []string{"header"},
 		ResourceName:           "mailbox",
 	})
