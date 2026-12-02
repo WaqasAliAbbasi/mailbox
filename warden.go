@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,7 +32,8 @@ type wardenVerifier struct {
 
 	mu      sync.Mutex
 	keys    map[string]ed25519.PublicKey
-	fetched time.Time
+	fetched time.Time // the last fetch that worked
+	tried   time.Time // the last fetch, whether it worked or not
 }
 
 func newWardenVerifier(issuer, resource string) *wardenVerifier {
@@ -95,19 +97,23 @@ func decodeSegment(segment string, into any) bool {
 	return err == nil && json.Unmarshal(raw, into) == nil
 }
 
-// key returns warden's key for kid, or nil if warden has none by that name.
+// key returns warden's key for kid, or nil if warden has none by that name. warden is asked at most once a
+// jwksMinRefetch, whether the last try worked or not: while it is down, requests don't each wait on it in turn.
 func (v *wardenVerifier) key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now := v.now()
 	k, known := v.keys[kid]
-	age := now.Sub(v.fetched)
-	if known && age < jwksMaxAge {
+	if known && now.Sub(v.fetched) < jwksMaxAge {
 		return k, nil
 	}
-	if !known && v.keys != nil && age < jwksMinRefetch {
-		return nil, nil
+	if now.Sub(v.tried) < jwksMinRefetch {
+		if v.keys == nil {
+			return nil, errors.New("warden's keys are unavailable; try again shortly")
+		}
+		return k, nil // a stale key is still trusted, an unknown kid is still unknown
 	}
+	v.tried = now
 	keys, err := v.fetch(ctx)
 	if err != nil {
 		if known { // warden briefly unreachable: keep trusting the key we already have

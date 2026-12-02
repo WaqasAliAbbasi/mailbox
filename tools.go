@@ -280,7 +280,8 @@ func readAttachment(a *attachment, in attachmentIn) (*mcp.CallToolResult, any, e
 	var image *mcp.ImageContent
 	switch kind {
 	case "":
-		return nil, nil, fmt.Errorf("%s (%s) is a kind of file that can't be read here", a.Name, a.Type)
+		// Not by name: the sender chose it, and an error carries no untrusted label.
+		return nil, nil, fmt.Errorf("attachment %d (%s) is a kind of file that can't be read here", in.Index, a.Type)
 	case "image":
 		data, mime, err := imageForClaude(a.data)
 		if err != nil {

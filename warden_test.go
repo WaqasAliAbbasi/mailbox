@@ -198,6 +198,42 @@ func TestWardenDown(t *testing.T) {
 	}
 }
 
+// While warden is down, it is asked at most once a minute: not on every request, each waiting on it in turn.
+func TestWardenDownIsntAskedOnEveryRequest(t *testing.T) {
+	w := newFakeWarden(t)
+	now := time.Now()
+	v := verifierAt(w, &now)
+	if _, err := v.verify(context.Background(), w.token(w.validClaims(now)), nil); err != nil {
+		t.Fatal(err)
+	}
+	w.down.Store(true)
+	now = now.Add(jwksMaxAge)
+	token := w.token(w.validClaims(now))
+	for range 10 {
+		if _, err := v.verify(context.Background(), token, nil); err != nil {
+			t.Fatalf("a known key: %v", err)
+		}
+	}
+	if n := w.fetches.Load(); n != 2 {
+		t.Fatalf("10 requests with warden down fetched %d times in all, want 2", n)
+	}
+
+	cold := verifierAt(w, &now)
+	for range 10 {
+		if _, err := cold.verify(context.Background(), token, nil); err == nil || errors.Is(err, auth.ErrInvalidToken) {
+			t.Fatalf("want a non-token error, got %v", err)
+		}
+	}
+	if n := w.fetches.Load(); n != 3 {
+		t.Fatalf("never having had the keys: %d fetches in all, want 3", n)
+	}
+	w.down.Store(false)
+	now = now.Add(jwksMinRefetch)
+	if _, err := cold.verify(context.Background(), token, nil); err != nil {
+		t.Fatalf("warden back: %v", err)
+	}
+}
+
 func TestJWKSIgnoresOtherKeyTypes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		_, _ = rw.Write([]byte(`{"keys":[

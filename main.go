@@ -24,6 +24,9 @@ import (
 var gitSHA = "unknown"
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == pdfChildArg {
+		pdfChild() // this process only reads one PDF (attachment.go, pdfText)
+	}
 	// JSON lines on stdout: the container's log, which holds the audit trail of tool calls (tools.go, auditLog).
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	cfg, err := loadConfig(os.Getenv)

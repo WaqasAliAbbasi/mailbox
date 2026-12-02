@@ -9,6 +9,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -19,8 +20,12 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"os"
+	"os/exec"
 	"path"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -116,16 +121,92 @@ func extractText(kind string, data []byte) (string, error) {
 	return cleanText(text), nil
 }
 
-// pdfText reads the text layer page by page. The reader panics on some malformed files: that is an error here.
-func pdfText(data []byte) (text string, err error) {
+// pdfChildArg, as the only argument, makes the binary the PDF reader (main.go): a PDF in on stdin, its text out on
+// stdout.
+const pdfChildArg = "pdf-text"
+
+const pdfChildMemory = 64 << 20 // the reader process's limit: what it holds past this, it exits
+
+var pdfTimeout = 20 * time.Second
+
+var errPDF = errors.New("the PDF couldn't be read: its structure is something this PDF reader doesn't handle")
+
+// pdfMu lets one PDF be read at a time: each reader process may take up to pdfChildMemory.
+var pdfMu sync.Mutex
+
+// pdfText reads a PDF in a process of its own. The reader can loop forever (a page tree that contains itself),
+// recurse until the stack overflows, or inflate a stream without limit, none of which recover can catch: here they
+// end that process, by the time limit, its own memory watchdog, or the kernel (which kills it first, by its
+// oom_score_adj), and the server carries on. The process gets no environment, so not the IMAP password.
+func pdfText(data []byte) (string, error) {
+	pdfMu.Lock()
+	defer pdfMu.Unlock()
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pdfTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, self, pdfChildArg)
+	cmd.Env = []string{}
+	cmd.Stdin = bytes.NewReader(data)
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	err = cmd.Run()
+	var exit *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		return "", errors.New("the PDF took too long to read, so it isn't read here")
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		// The reader's own error, one of the fixed messages readPDF returns.
+		return "", errors.New(strings.TrimSpace(stderr.String()))
+	case err != nil:
+		return "", errors.New("the PDF is too large or complex to read here")
+	}
+	return out.String(), nil
+}
+
+// pdfChild is the reader process: it reads the PDF on stdin and writes its text to stdout, or one of readPDF's errors
+// to stderr with exit code 1. Any other end (out of memory, a stack overflow, a kill) is a different exit.
+func pdfChild() {
+	// Where the container runs short of memory, this process is the one the kernel kills. Best effort: Linux only.
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("1000"), 0)
+	debug.SetMaxStack(16 << 20)
+	debug.SetMemoryLimit(pdfChildMemory / 2)
+	go func() {
+		for {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			if ms.Sys-ms.HeapReleased > pdfChildMemory {
+				os.Exit(3)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, maxMessageBytes))
+	if err != nil {
+		os.Exit(3)
+	}
+	text, err := readPDF(data)
+	if err != nil {
+		fmt.Fprint(os.Stderr, err)
+		os.Exit(1)
+	}
+	_, _ = os.Stdout.WriteString(text)
+	os.Exit(0)
+}
+
+// readPDF reads the text layer page by page. The reader panics on some malformed files: that is an error here. Its
+// error messages can quote the file's bytes, so they aren't passed on.
+func readPDF(data []byte) (text string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			text, err = "", pdfError(fmt.Errorf("%v", r))
+			text, err = "", errPDF
 		}
 	}()
 	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", pdfError(err)
+		return "", errPDF
 	}
 	var b strings.Builder
 	fonts := map[string]*pdf.Font{}
@@ -142,7 +223,7 @@ func pdfText(data []byte) (text string, err error) {
 		}
 		pageText, err := p.GetPlainText(fonts)
 		if err != nil {
-			return "", pdfError(err)
+			return "", errPDF
 		}
 		if r.NumPage() > 1 {
 			fmt.Fprintf(&b, "\n\n--- page %d ---\n", i)
@@ -158,18 +239,12 @@ func pdfText(data []byte) (text string, err error) {
 	return b.String(), nil
 }
 
-// pdfError words a PDF reader's failure for Claude. The reader's messages can quote raw bytes of the file, so only
-// its printable start is kept.
-func pdfError(err error) error {
-	reason := strings.Map(func(r rune) rune {
-		if r == utf8.RuneError || !unicode.IsPrint(r) {
-			return -1
-		}
-		return r
-	}, strings.ToValidUTF8(err.Error(), ""))
-	reason = strings.TrimSpace(string([]rune(reason)[:min(len([]rune(reason)), 80)]))
-	return fmt.Errorf("the PDF couldn't be read: its structure is something this PDF reader doesn't handle (%s)", reason)
-}
+// Errors that reach Claude never quote the document: a parser's message, or a part's name, is text the sender chose.
+var (
+	errMalformed = errors.New("the document is malformed, so it isn't read")
+	errMissing   = errors.New("the document is missing a part it needs, so it isn't read")
+	errTooBig    = fmt.Errorf("the document inflates to more than %d MB, so it isn't read", maxExtractBytes>>20)
+)
 
 // readZipFile reads one file of an Office document, refusing more than maxExtractBytes decompressed.
 func readZipFile(zr *zip.Reader, name string) ([]byte, error) {
@@ -185,12 +260,12 @@ func readZipFile(zr *zip.Reader, name string) ([]byte, error) {
 				return nil, err
 			}
 			if len(b) > maxExtractBytes {
-				return nil, fmt.Errorf("%s inflates to more than %d MB, so it isn't read", name, maxExtractBytes>>20)
+				return nil, errTooBig
 			}
 			return b, nil
 		}
 	}
-	return nil, fmt.Errorf("the document has no %s", name)
+	return nil, errMissing
 }
 
 // xmlText is the text of Office XML: the contents of <t> elements, a line per paragraph <p>, tabs and breaks kept.
@@ -205,7 +280,7 @@ func xmlText(data []byte) (string, error) {
 			return strings.TrimSpace(b.String()), nil
 		}
 		if err != nil {
-			return "", fmt.Errorf("the document is malformed: %w", err)
+			return "", errMalformed
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -235,7 +310,7 @@ func xmlText(data []byte) (string, error) {
 func docxText(data []byte) (string, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", fmt.Errorf("the document couldn't be opened: %w", err)
+		return "", errMalformed
 	}
 	b, err := readZipFile(zr, "word/document.xml")
 	if err != nil {
@@ -250,7 +325,7 @@ var slideName = regexp.MustCompile(`^ppt/slides/slide(\d+)\.xml$`)
 func pptxText(data []byte) (string, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", fmt.Errorf("the presentation couldn't be opened: %w", err)
+		return "", errMalformed
 	}
 	var nums []int
 	for _, f := range zr.File {
@@ -268,7 +343,7 @@ func pptxText(data []byte) (string, error) {
 			return "", err
 		}
 		if total += len(b); total > maxExtractBytes {
-			return "", fmt.Errorf("the presentation inflates to more than %d MB, so it isn't read", maxExtractBytes>>20)
+			return "", errTooBig
 		}
 		text, err := xmlText(b)
 		if err != nil {
@@ -284,7 +359,7 @@ func pptxText(data []byte) (string, error) {
 func xlsxText(data []byte) (string, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", fmt.Errorf("the spreadsheet couldn't be opened: %w", err)
+		return "", errMalformed
 	}
 	var shared []string
 	if b, err := readZipFile(zr, "xl/sharedStrings.xml"); err == nil {
@@ -294,7 +369,7 @@ func xlsxText(data []byte) (string, error) {
 			} `xml:"si"`
 		}
 		if err := xml.Unmarshal(b, &sst); err != nil {
-			return "", fmt.Errorf("the spreadsheet is malformed: %w", err)
+			return "", errMalformed
 		}
 		for _, si := range sst.SI {
 			text, err := xmlText(append(append([]byte("<si>"), si.Inner...), "</si>"...))
@@ -315,7 +390,7 @@ func xlsxText(data []byte) (string, error) {
 		} `xml:"sheets>sheet"`
 	}
 	if err := xml.Unmarshal(wb, &workbook); err != nil {
-		return "", fmt.Errorf("the spreadsheet is malformed: %w", err)
+		return "", errMalformed
 	}
 	rb, err := readZipFile(zr, "xl/_rels/workbook.xml.rels")
 	if err != nil {
@@ -328,7 +403,7 @@ func xlsxText(data []byte) (string, error) {
 		} `xml:"Relationship"`
 	}
 	if err := xml.Unmarshal(rb, &rels); err != nil {
-		return "", fmt.Errorf("the spreadsheet is malformed: %w", err)
+		return "", errMalformed
 	}
 	targets := map[string]string{}
 	for _, r := range rels.Rel {
@@ -338,69 +413,115 @@ func xlsxText(data []byte) (string, error) {
 		}
 		targets[r.ID] = path.Clean(t)
 	}
-	var parts []string
-	total := 0
-	for _, s := range workbook.Sheets {
-		target, ok := targets[s.ID]
+	var b strings.Builder
+	read := 0
+	for _, sheet := range workbook.Sheets {
+		target, ok := targets[sheet.ID]
 		if !ok {
 			continue
 		}
-		b, err := readZipFile(zr, target)
+		data, err := readZipFile(zr, target)
 		if err != nil {
 			return "", err
 		}
-		if total += len(b); total > maxExtractBytes {
-			return "", fmt.Errorf("the spreadsheet inflates to more than %d MB, so it isn't read", maxExtractBytes>>20)
+		if read += len(data); read > maxExtractBytes {
+			return "", errTooBig
 		}
-		rows, err := sheetRows(b, shared)
-		if err != nil {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("## Sheet: " + sheet.Name + "\n")
+		if err := sheetRows(&b, data, shared); err != nil {
 			return "", err
 		}
-		parts = append(parts, "## Sheet: "+s.Name+"\n"+rows)
 	}
-	return strings.Join(parts, "\n\n"), nil
+	return b.String(), nil
 }
 
-func sheetRows(data []byte, shared []string) (string, error) {
-	var sheet struct {
-		Rows []struct {
-			Cells []struct {
-				Ref    string `xml:"r,attr"`
-				Type   string `xml:"t,attr"`
-				Value  string `xml:"v"`
-				Inline struct {
-					XML []byte `xml:",innerxml"`
-				} `xml:"is"`
-			} `xml:"c"`
-		} `xml:"sheetData>row"`
-	}
-	if err := xml.Unmarshal(data, &sheet); err != nil {
-		return "", fmt.Errorf("the spreadsheet is malformed: %w", err)
-	}
-	var lines []string
-	for _, row := range sheet.Rows {
-		var fields []string
-		for _, c := range row.Cells {
-			col := column(c.Ref)
-			for col > len(fields) {
-				fields = append(fields, "")
-			}
-			v := c.Value
-			switch c.Type {
-			case "s":
-				if i, err := strconv.Atoi(v); err == nil && i >= 0 && i < len(shared) {
-					v = shared[i]
-				}
-			case "inlineStr":
-				v, _ = xmlText(append(append([]byte("<is>"), c.Inline.XML...), "</is>"...))
-			case "b":
-				v = map[string]string{"1": "TRUE", "0": "FALSE"}[v]
-			}
-			fields = append(fields, strings.NewReplacer("\t", " ", "\n", " ").Replace(v))
+// sheetRows writes a sheet to b as tab-separated rows. A few bytes of XML can stand for far more text (a cell in
+// column XFD pads its row with 16,383 tabs; one long shared string can fill every cell), so the sheet is read a token
+// at a time, never held whole as cells, and the text stops at maxExtractBytes.
+func sheetRows(b *strings.Builder, data []byte, shared []string) error {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	var (
+		rows, fields   int    // rows begun; fields written in this row
+		col            int    // the current cell's column
+		typ            string // the current cell's t
+		value          strings.Builder
+		inValue, inStr bool // in <v>; in an inline string's <t>
+		clean          = strings.NewReplacer("\t", " ", "\n", " ")
+	)
+	field := func(v string) {
+		if fields > 0 {
+			b.WriteByte('\t')
 		}
-		lines = append(lines, strings.Join(fields, "\t"))
+		b.WriteString(v)
+		fields++
 	}
-	return strings.Join(lines, "\n"), nil
+	for {
+		tok, err := d.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return errMalformed
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "row":
+				if rows > 0 {
+					b.WriteByte('\n')
+				}
+				rows, fields = rows+1, 0
+			case "c":
+				col, typ = -1, ""
+				value.Reset()
+				for _, a := range t.Attr {
+					switch a.Name.Local {
+					case "r":
+						col = column(a.Value)
+					case "t":
+						typ = a.Value
+					}
+				}
+			case "v":
+				inValue = true
+			case "t":
+				inStr = typ == "inlineStr"
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "v":
+				inValue = false
+			case "t":
+				inStr = false
+			case "c":
+				for col > fields {
+					field("")
+				}
+				v := value.String()
+				switch typ {
+				case "s":
+					if i, err := strconv.Atoi(v); err == nil && i >= 0 && i < len(shared) {
+						v = shared[i]
+					}
+				case "inlineStr":
+					v = strings.TrimSpace(v)
+				case "b":
+					v = map[string]string{"1": "TRUE", "0": "FALSE"}[v]
+				}
+				field(clean.Replace(v))
+				if b.Len() > maxExtractBytes {
+					return errTooBig
+				}
+			}
+		case xml.CharData:
+			if inValue || inStr {
+				value.Write(t)
+			}
+		}
+	}
 }
 
 // column is the 0-based column of a cell reference like "C12"; -1 (append) when there's none.
@@ -447,18 +568,86 @@ func cleanText(s string) string {
 
 // pageOf returns up to n characters of text from character start, and where the next page starts (0 at the end).
 func pageOf(text string, start, n int) (string, int) {
-	if start >= utf8.RuneCountInString(text) {
+	rest := text[runeOffset(text, start):]
+	if rest == "" {
 		return "", 0
 	}
-	r := []rune(text)[start:]
-	if len(r) <= n {
-		return string(r), 0
+	end := runeOffset(rest, n)
+	if end == len(rest) {
+		return rest, 0
 	}
-	return string(r[:n]), start + n
+	return rest[:end], start + n
+}
+
+// runeOffset is the byte offset of character n of s, or len(s) when s is shorter. It walks the string rather than
+// converting it to []rune, which for 20 MB of text would take 80 MB.
+func runeOffset(s string, n int) int {
+	i := 0
+	for i < len(s) && n > 0 {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		n--
+	}
+	return i
 }
 
 // decodeMu lets one image be decoded at a time: decoded pixels are what could exhaust the container's memory.
 var decodeMu sync.Mutex
+
+// decodedBytes is the most memory decoding the image can take: its pixels at the size its colour model stores them
+// (8 bytes for 16-bit PNG, 3 for full-resolution YCbCr JPEG), and for a progressive JPEG the coefficients the decoder
+// keeps for every block, 4 bytes per pixel per component.
+func decodedBytes(cfg image.Config, data []byte) int64 {
+	var perPixel int64
+	switch cfg.ColorModel {
+	case color.GrayModel, color.AlphaModel:
+		perPixel = 1
+	case color.Gray16Model, color.Alpha16Model:
+		perPixel = 2
+	case color.YCbCrModel:
+		perPixel = 3
+	case color.RGBA64Model, color.NRGBA64Model:
+		perPixel = 8
+	default:
+		perPixel = 4 // RGBA, NRGBA, CMYK
+		if _, ok := cfg.ColorModel.(color.Palette); ok {
+			perPixel = 1
+		}
+	}
+	if progressiveJPEG(data) {
+		components := int64(3)
+		if cfg.ColorModel == color.GrayModel {
+			components = 1
+		} else if cfg.ColorModel == color.CMYKModel {
+			components = 4
+		}
+		perPixel += 4 * components
+	}
+	return int64(cfg.Width) * int64(cfg.Height) * perPixel
+}
+
+// progressiveJPEG reports whether data is a JPEG whose frame is progressive (SOF2), by walking its marker segments.
+func progressiveJPEG(data []byte) bool {
+	if !bytes.HasPrefix(data, []byte("\xff\xd8")) {
+		return false
+	}
+	for i := 2; i+4 <= len(data); {
+		if data[i] != 0xff {
+			return false
+		}
+		switch marker := data[i+1]; {
+		case marker == 0xff: // fill byte
+			i++
+			continue
+		case marker == 0xc2, marker == 0xc6, marker == 0xca, marker == 0xce:
+			return true
+		case marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc, marker == 0xda:
+			return false // another frame type, or the scan began
+		}
+		i += 2 + (int(data[i+2])<<8 | int(data[i+3]))
+	}
+	return false
+}
 
 // imageForClaude returns an image as Claude can take it: as it is when it's small, else scaled down to maxImageEdge
 // as a JPEG. Dimensions are read from the header first, so a decompression bomb is refused before it is decoded.
@@ -473,7 +662,7 @@ func imageForClaude(data []byte) ([]byte, string, error) {
 	if len(data) <= maxPassThrough && max(cfg.Width, cfg.Height) <= maxImageEdge {
 		return data, "image/" + format, nil
 	}
-	if int64(cfg.Width)*int64(cfg.Height)*4 > maxDecodeBytes {
+	if decodedBytes(cfg, data) > maxDecodeBytes {
 		return nil, "", fmt.Errorf("the image is %d×%d, too large to open here", cfg.Width, cfg.Height)
 	}
 	decodeMu.Lock()

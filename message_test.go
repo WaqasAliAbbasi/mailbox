@@ -187,6 +187,23 @@ func TestHTMLDropsHiddenText(t *testing.T) {
 	}
 }
 
+// Hidden by the message's own stylesheet, behind a CSS comment, off-screen, or in a 1px font.
+func TestHTMLDropsTextHiddenOtherWays(t *testing.T) {
+	src := `<html><head><style>
+/* preheader */ .preheader, td.Ghost { display: none !important }
+#secret{opacity:0} .small{font-size:1px} .shown{color:red}
+@media (max-width:600px) { .desktop { display:none } }
+</style></head><body>
+<div class="x preheader">by class</div><table><tr><td class="ghost">by tag.class</td></tr></table>
+<p id="secret">by id</p><p class="small">tiny class</p><p class="shown desktop">Shown</p>
+<span style="display:/**/none">comment</span><div style="position:absolute;left:-9999px">offscreen</div>
+<span style="font-size:1px">one px</span><span style="font-size:1px"><b style="font-size:14px">Readable</b></span>
+<p style="font-size:1em">Normal</p></body></html>`
+	if got, want := htmlToText(src), "Shown\n\nReadable\n\nNormal"; got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}
+
 // Email templates (MJML and the like) set font-size:0 on layout cells to close the gaps between inline blocks, and
 // give the text inside its own size: that text is visible. Text that inherits the zero size is not.
 func TestHTMLFontSizeZeroLayout(t *testing.T) {

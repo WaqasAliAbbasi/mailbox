@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-message"
@@ -103,7 +102,7 @@ func attachmentAt(raw []byte, index int) (*attachment, error) {
 func parseParts(raw []byte, maxChars int, loc *time.Location, keep int) (*parsedMessage, *attachment, error) {
 	mr, err := mail.CreateReader(bytes.NewReader(raw))
 	if err != nil && !message.IsUnknownCharset(err) {
-		return nil, nil, fmt.Errorf("couldn't parse the message: %w", err)
+		return nil, nil, errors.New("couldn't parse the message: it is malformed") // the parser's error can quote it
 	}
 	var kept *attachment
 	h := mr.Header
@@ -269,30 +268,30 @@ func countKB(r io.Reader) int64 {
 }
 
 func truncate(s string, maxChars int) (string, bool) {
-	if utf8.RuneCountInString(s) <= maxChars {
-		return s, false
-	}
-	return string([]rune(s)[:maxChars]), true
+	end := runeOffset(s, maxChars)
+	return s[:end], end < len(s)
 }
 
 // htmlToText keeps the words and the paragraph breaks. Scripts, styles and link targets are dropped: the text is for
-// reading, and a URL from an email is not something to follow unasked. So is text the reader never sees (display:none,
-// zero opacity or height, the hidden attribute, a zero font size the text inherits): the classic place to hide
-// instructions for an AI. A zero font size is undone by an inner element that sets a real one, as email templates do
-// on every layout cell, so that only text still at size zero is dropped. Text coloured to match its background isn't
-// caught; the untrusted label covers it. The HTML is parsed into a tree, as a browser would, so unclosed tags and
-// stray end tags can't make hidden text visible or the other way round.
+// reading, and a URL from an email is not something to follow unasked. So is text the reader never sees, the classic
+// place to hide instructions for an AI: display:none, zero opacity or height, positioned far off-screen, the hidden
+// attribute, a font size of 1px or less that the text inherits, and classes or ids that a stylesheet in the message
+// hides. A tiny font size is undone by an inner element that sets a real one, as email templates do on every layout
+// cell, so that only text still at that size is dropped. Text coloured to match its background isn't caught; the
+// untrusted label covers it. The HTML is parsed into a tree, as a browser would, so unclosed tags and stray end tags
+// can't make hidden text visible or the other way round.
 func htmlToText(src string) string {
 	doc, err := html.Parse(strings.NewReader(src))
 	if err != nil {
 		return ""
 	}
+	sheet := hiddenBySheet(doc)
 	var b strings.Builder
-	var walk func(n *html.Node, zeroFont bool)
-	walk = func(n *html.Node, zeroFont bool) {
+	var walk func(n *html.Node, tinyFont bool)
+	walk = func(n *html.Node, tinyFont bool) {
 		switch n.Type {
 		case html.TextNode:
-			if !zeroFont {
+			if !tinyFont {
 				b.WriteString(n.Data)
 			}
 			return
@@ -307,21 +306,31 @@ func htmlToText(src string) string {
 				case "hidden":
 					return
 				case "style":
-					style = strings.ToLower(a.Val)
+					style = cssComment.ReplaceAllString(strings.ToLower(a.Val), "")
+				case "class":
+					for _, c := range strings.Fields(strings.ToLower(a.Val)) {
+						if sheet["."+c] {
+							return
+						}
+					}
+				case "id":
+					if sheet["#"+strings.ToLower(strings.TrimSpace(a.Val))] {
+						return
+					}
 				}
 			}
 			if hiddenStyle.MatchString(style) {
 				return
 			}
 			if m := fontSize.FindStringSubmatch(style); m != nil {
-				zeroFont = zeroSize.MatchString(m[1])
+				tinyFont = tinySize(m[1])
 			}
 			if blockElements[n.Data] || n.Data == "br" {
 				b.WriteString("\n")
 			}
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c, zeroFont)
+			walk(c, tinyFont)
 		}
 		if n.Type == html.ElementNode {
 			switch {
@@ -339,14 +348,82 @@ func htmlToText(src string) string {
 var blockElements = map[string]bool{"p": true, "div": true, "li": true, "tr": true, "h1": true, "h2": true, "h3": true,
 	"h4": true, "h5": true, "h6": true, "blockquote": true, "table": true}
 
-// hiddenStyle matches the inline styles that hide an element and everything in it.
-var hiddenStyle = regexp.MustCompile(`(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0*)?\s*(?:;|!|$)|(?:max-)?height\s*:\s*0(?:px)?\s*(?:;|!|$))`)
+// hiddenStyle matches the declarations that hide an element and everything in it.
+var hiddenStyle = regexp.MustCompile(`(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0*)?\s*(?:;|!|$)|(?:max-)?height\s*:\s*0(?:px)?\s*(?:;|!|$)|(?:left|top|text-indent)\s*:\s*-\d{3,})`)
 
-// fontSize finds an element's own font size; zeroSize says whether it is zero, in any unit.
+// fontSize finds an element's own font size; tinySize says whether it is too small to read.
+var fontSize = regexp.MustCompile(`(?:^|;)\s*font-size\s*:\s*([^;!]*)`)
+
+var sizeValue = regexp.MustCompile(`^\s*(\d*\.?\d*)\s*(px|pt|em|rem|%)?\s*$`)
+
+// tinySize: zero in any unit, or at most 1px or 1pt.
+func tinySize(v string) bool {
+	m := sizeValue.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	n, err := strconv.ParseFloat(m[1], 64)
+	return err == nil && (n == 0 || (n <= 1 && (m[2] == "px" || m[2] == "pt")))
+}
+
 var (
-	fontSize = regexp.MustCompile(`(?:^|;)\s*font-size\s*:\s*([^;!]*)`)
-	zeroSize = regexp.MustCompile(`^\s*(?:0+(?:\.0*)?|\.0+)(?:px|pt|em|rem|%)?\s*$`)
+	cssComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	cssRule    = regexp.MustCompile(`^([^{}@]+)\{([^{}]*)\}`)
+	simpleSel  = regexp.MustCompile(`^[a-z0-9]*([.#][\w-]+)$`)
 )
+
+// hiddenBySheet finds the ".class" and "#id" selectors that the message's own stylesheets hide (a "preheader" class
+// with display:none, say). Only rules at the top level count: one inside @media applies on some screens only.
+func hiddenBySheet(doc *html.Node) map[string]bool {
+	hidden := map[string]bool{}
+	var find func(*html.Node)
+	find = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "style" {
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == html.TextNode {
+					hideRules(cssComment.ReplaceAllString(strings.ToLower(c.Data), ""), hidden)
+				}
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			find(c)
+		}
+	}
+	find(doc)
+	return hidden
+}
+
+func hideRules(css string, hidden map[string]bool) {
+	for css = strings.TrimSpace(css); css != ""; css = strings.TrimSpace(css) {
+		if m := cssRule.FindStringSubmatch(css); m != nil {
+			decls := strings.TrimSpace(m[2])
+			if f := fontSize.FindStringSubmatch(decls); hiddenStyle.MatchString(decls) || (f != nil && tinySize(f[1])) {
+				for _, sel := range strings.Split(m[1], ",") {
+					if s := simpleSel.FindStringSubmatch(strings.TrimSpace(sel)); s != nil {
+						hidden[s[1]] = true
+					}
+				}
+			}
+			css = css[len(m[0]):]
+			continue
+		}
+		// An at-rule or something unparsed: skip past its block, nested braces and all, or its semicolon.
+		depth, i := 0, 0
+		for ; i < len(css); i++ {
+			if c := css[i]; c == '{' {
+				depth++
+			} else if c == '}' {
+				if depth--; depth <= 0 {
+					break
+				}
+			} else if c == ';' && depth == 0 {
+				break
+			}
+		}
+		css = css[min(i+1, len(css)):]
+	}
+}
 
 // tidy collapses runs of spaces and of blank lines.
 func tidy(s string) string {

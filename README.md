@@ -34,7 +34,9 @@ Claude ──/mcp + warden token──► mailbox ──IMAP (app-specific passw
   for any call, `mailbox:write` for drafts, moves and flags.
 - **Email text is untrusted.** Tool results label it as written by the sender, and the server instructions tell
   Claude not to act on it. HTML is reduced to text with link targets dropped, and so is text the reader never sees
-  (`display:none`, zero size or opacity, `hidden`), where instructions aimed at an AI usually hide.
+  (`display:none`, zero size or opacity, 1px fonts, far off-screen, `hidden`, classes and ids the message's own
+  stylesheet hides), where instructions aimed at an AI usually hide. Errors never quote a message or attachment: they
+  carry no untrusted label, so a parser's message or a file's name stays out of them.
 - **Every tool call is logged**, as JSON on stdout: who, which tool, what it touched (ids, folders, recipients'
   domains) and whether it worked. Never search terms, subjects or bodies.
 - **At most 2 IMAP connections at a time.** iCloud allows only a few per account, and Mail on the owner's devices
@@ -86,13 +88,17 @@ Real mail that a straightforward parser got wrong, each with a test:
 
 - **Images** go to Claude as images: as they are when under 3 MB and 1568 px, else scaled to 1568 px on the long
   side as JPEG (transparency on white). The header's dimensions are checked before decoding, and one image is decoded
-  at a time within 48 MB, so a decompression bomb can't take the 128 MB container down.
-- **PDF** text comes from `ledongthuc/pdf`, page by page. A scan has no text layer and says so; a few PDFs this reader
-  can't parse (about 1 in 30 of the owner's) fail with a plain error. Its panics are recovered, and its error
-  messages, which can quote the file's bytes, are reduced to printable text.
+  at a time within 48 MB, counted at what the decoder really holds (8 bytes a pixel for 16-bit PNG; a progressive
+  JPEG's coefficients too), so a decompression bomb can't take the 128 MB container down.
+- **PDF** text comes from `ledongthuc/pdf`, page by page, in a process of its own (the binary run as
+  `/mailbox pdf-text`, with no environment): the reader can loop forever on a page tree that contains itself, overflow
+  its stack, or inflate a stream without limit. That process ends after 20 s or past 64 MB, and is the one the kernel
+  kills first if memory runs short; the server carries on. A scan has no text layer and says so; a few PDFs this reader
+  can't parse (about 1 in 30 of the owner's) fail with a plain error.
 - **Word, Excel, PowerPoint** (`.docx`, `.xlsx`, `.pptx`) are zips of XML, read with the standard library: paragraph
   text; each sheet as tab-separated rows (dates stay Excel day numbers); each slide's text. At most 20 MB is inflated,
-  against zip bombs.
+  against zip bombs, and a spreadsheet's text stops at 20 MB too: read a token at a time, since a few bytes can stand
+  for far more (a cell in column XFD pads its row with 16,383 tabs).
 - **Calendar, text, CSV, HTML, forwarded mail** come back as text, the HTML through the same converter as bodies.
 - **Not read:** zip archives, old `.doc`, e-books.
 
