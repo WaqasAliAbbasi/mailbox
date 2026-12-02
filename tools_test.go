@@ -227,7 +227,7 @@ func TestRoutes(t *testing.T) {
 
 func TestToolsNeedWriteScope(t *testing.T) {
 	// The handlers must refuse before touching IMAP: this mailer would panic if dialled.
-	s := newServer(&mailer{})
+	s := newServer(&mailer{}, "")
 	ct, st := mcp.NewInMemoryTransports()
 	ctx := context.Background()
 	if _, err := s.Connect(ctx, st, nil); err != nil {

@@ -6,6 +6,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
+COPY assets/icon-512.png ./assets/
 # The commit this image was built from, compiled in and reported by /health so a deploy can wait for the new release.
 ARG GIT_SHA=unknown
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.gitSHA=$GIT_SHA" -o /mailbox .

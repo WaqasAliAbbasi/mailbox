@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- An envelope: the connector's icon in Claude (served at /icon.png, named in serverInfo.icons). -->
+  <rect width="512" height="512" fill="#1d4e89"/>
+  <g fill="none" stroke="#fff" stroke-width="28" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="96" y="148" width="320" height="216" rx="24"/>
+    <path d="M112 168l144 112 144-112"/>
+  </g>
+</svg>

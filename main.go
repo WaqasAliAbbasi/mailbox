@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -22,6 +23,11 @@ import (
 
 // gitSHA is the commit the binary was built from (-ldflags "-X main.gitSHA=..."), reported by /health.
 var gitSHA = "unknown"
+
+// iconPNG is the connector's icon, served at /icon.png and named in serverInfo.icons. assets/icon.svg is its source.
+//
+//go:embed assets/icon-512.png
+var iconPNG []byte
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == pdfChildArg {
@@ -59,7 +65,7 @@ func main() {
 }
 
 func routes(cfg *config, m *mailer, v *wardenVerifier) http.Handler {
-	mcpServer := newServer(m)
+	mcpServer := newServer(m, cfg.publicURL+"/icon.png")
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	metadataURL := cfg.publicURL + "/.well-known/oauth-protected-resource/mcp"
 	// No Scopes here: the SDK would name them in the 401's challenge, and Claude asks warden for exactly what the
@@ -86,6 +92,11 @@ func routes(cfg *config, m *mailer, v *wardenVerifier) http.Handler {
 	mux.Handle("/mcp", http.MaxBytesHandler(requireToken(mcpHandler), 1<<20))
 	mux.Handle("GET /.well-known/oauth-protected-resource", metadata)
 	mux.Handle("GET /.well-known/oauth-protected-resource/mcp", metadata)
+	mux.HandleFunc("GET /icon.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(iconPNG)
+	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sha": gitSHA})

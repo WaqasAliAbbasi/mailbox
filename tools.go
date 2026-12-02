@@ -44,8 +44,13 @@ const (
 	maxMaxChars     = 100_000
 )
 
-func newServer(m *mailer) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "mailbox", Version: gitSHA}, &mcp.ServerOptions{Instructions: instructions})
+// newServer's iconURL is where routes serves iconPNG; Claude shows it beside the connector.
+func newServer(m *mailer, iconURL string) *mcp.Server {
+	impl := &mcp.Implementation{Name: "mailbox", Version: gitSHA}
+	if iconURL != "" {
+		impl.Icons = []mcp.Icon{{Source: iconURL, MIMEType: "image/png", Sizes: []string{"512x512"}}}
+	}
+	s := mcp.NewServer(impl, &mcp.ServerOptions{Instructions: instructions})
 	no, yes := false, true
 
 	mcp.AddTool(s, &mcp.Tool{
