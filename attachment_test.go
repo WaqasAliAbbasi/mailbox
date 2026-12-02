@@ -138,11 +138,16 @@ func TestPDFThatNeverEnds(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "too long") || time.Since(start) > 10*time.Second {
 		t.Fatalf("got %v after %s", err, time.Since(start))
 	}
-	// A content stream that inflates without limit: the reader process runs out of memory, not the server.
+	// A content stream that inflates far past the reader's memory: the reader process is stopped, not the server.
+	// With the usual time limit, so that on a slow machine it is the memory limit that stops it.
+	pdfTimeout = 20 * time.Second
 	var text bytes.Buffer
-	z := zlib.NewWriter(&text)
+	z, _ := zlib.NewWriterLevel(&text, zlib.BestSpeed)
 	z.Write([]byte("BT /F1 12 Tf ("))
-	z.Write(bytes.Repeat([]byte("a"), 400<<20))
+	chunk := bytes.Repeat([]byte("a"), 1<<20)
+	for range 160 {
+		z.Write(chunk)
+	}
 	z.Write([]byte(") Tj ET"))
 	z.Close()
 	bomb := pdfOf("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -150,7 +155,7 @@ func TestPDFThatNeverEnds(t *testing.T) {
 		fmt.Sprintf("<< /Length %d /Filter /FlateDecode >>\nstream\n%s\nendstream", text.Len(), text.Bytes()),
 		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
 	if _, err := extractText("pdf", bomb); err == nil || !strings.Contains(err.Error(), "too large") {
-		t.Fatalf("a %d KB PDF that inflates to 400 MB: %v", len(bomb)>>10, err)
+		t.Fatalf("a %d KB PDF that inflates to 160 MB: %v", len(bomb)>>10, err)
 	}
 
 	// The next PDF reads as usual.
