@@ -13,8 +13,9 @@ Claude ──/mcp + warden token──► mailbox ──IMAP (app-specific passw
 |---|---|---|
 | `mail_folders` | folders with message/unread counts and their roles | `mailbox:read` |
 | `mail_search` | one folder or all of them (but Trash and Junk), newest first, by text/from/to/subject/dates/unread/flagged | `mailbox:read` |
-| `mail_read` | headers, body as text (HTML converted), attachment names and sizes | `mailbox:read` |
-| `mail_draft` | a plain-text draft in Drafts, optionally threaded as a reply; returns who it's addressed to | `mailbox:write` |
+| `mail_read` | headers, body as text (HTML converted), attachments by index, name and size | `mailbox:read` |
+| `mail_attachment` | one attachment: images to look at; PDF, Word, Excel, PowerPoint, calendar, text, HTML and forwarded mail as text, a page at a time | `mailbox:read` |
+| `mail_draft` | a plain-text draft in Drafts, optionally a reply (see below); returns who it's addressed to | `mailbox:write` |
 | `mail_move` | one message to another folder (Trash is the nearest thing to delete) | `mailbox:write` |
 | `mail_flag` | read/unread, flagged/unflagged | `mailbox:write` |
 
@@ -39,12 +40,64 @@ Claude ──/mcp + warden token──► mailbox ──IMAP (app-specific passw
 - **At most 2 IMAP connections at a time.** iCloud allows only a few per account, and Mail on the owner's devices
   needs them too.
 
+## Replies, as Mail writes them
+
+A draft with `reply_to` is built the way Mail's Reply builds one, so it reads the same to the recipient:
+
+- threaded with `In-Reply-To` and `References` (the parent's `In-Reply-To` when it has no `References`);
+- addressed, unless `to` is given, to the original's `Reply-To`, else its sender; for a message the owner sent, to
+  its recipients;
+- recipients given as a bare address get the name the original used for them (`GiveWell <info@givewell.org>`);
+- the original quoted under the reply: `On 18 Nov 2026, at 10:06 AM, GiveWell <info@givewell.org> wrote:`, then its
+  text with `> ` before each line;
+- `Re: ` before the subject, unless it's there already; From with `FROM_NAME`; Date in `TIMEZONE`.
+
+Mail quotes in HTML (a blue bar); these drafts are plain text, which Mail shows with the same bar.
+
 ## iCloud's IMAP, as found
 
 - No MOVE (see above), no SPECIAL-USE: only Trash and Sent are marked, so Drafts, Junk and Archive go by name.
 - UIDPLUS, LIST-STATUS and SORT are announced only after login, so capabilities are re-read then.
+- SEARCH TEXT and SUBJECT match each word separately and loosely (`change email` finds "Email address changed"),
+  not the substring RFC 3501 asks for. The tool descriptions tell Claude so.
+- SINCE and BEFORE take UTC days. The user's days are in `TIMEZONE`, so IMAP is asked for a day more each way and the
+  results are trimmed to the exact span by INTERNALDATE.
 - SORT is advertised but ignores the sort key. Results are ordered by INTERNALDATE, fetched for every match and
   sorted here: iCloud kept the original dates on imported mail, and it's 5× cheaper than the Date header.
+
+## Mail as found
+
+Real mail that a straightforward parser got wrong, each with a test:
+
+- Apple Mail splits the text around attachments into several `text/plain` parts; all of them are the body.
+- `format=flowed` (RFC 3676) bodies are unwrapped, so sentences aren't broken mid-line; bodies always use `\n`.
+- Labels ISO-8859-1 and ASCII are decoded as Windows-1252, as browsers and Mail do (curly quotes from Outlook and
+  Salesforce). Search results decode every charset `mail_read` does (ISO-2022-JP subjects were left as `=?…?=`).
+- Email templates set `font-size:0` on layout cells and size the text inside again: only text still at size zero
+  counts as hidden. The HTML is parsed as a tree, as a browser would.
+- Message-IDs a strict parser rejects (a colon in the domain, no angle brackets) are kept, so replies still thread.
+- Text parts that aren't the body (a `text/calendar` invitation) are listed with the attachments; an attachment's
+  name comes from `Content-Type` when `Content-Disposition` has none.
+
+## Attachments
+
+`mail_attachment` decides what a file is from its first bytes, not its label (mail calls PDFs
+`application/octet-stream` and even `application/zip`), then:
+
+- **Images** go to Claude as images: as they are when under 3 MB and 1568 px, else scaled to 1568 px on the long
+  side as JPEG (transparency on white). The header's dimensions are checked before decoding, and one image is decoded
+  at a time within 48 MB, so a decompression bomb can't take the 128 MB container down.
+- **PDF** text comes from `ledongthuc/pdf`, page by page. A scan has no text layer and says so; a few PDFs this reader
+  can't parse (about 1 in 30 of the owner's) fail with a plain error. Its panics are recovered, and its error
+  messages, which can quote the file's bytes, are reduced to printable text.
+- **Word, Excel, PowerPoint** (`.docx`, `.xlsx`, `.pptx`) are zips of XML, read with the standard library: paragraph
+  text; each sheet as tab-separated rows (dates stay Excel day numbers); each slide's text. At most 20 MB is inflated,
+  against zip bombs.
+- **Calendar, text, CSV, HTML, forwarded mail** come back as text, the HTML through the same converter as bodies.
+- **Not read:** zip archives, old `.doc`, e-books.
+
+Text comes in pages of `max_chars` with a `next_start`, and control characters become `�` (Stripe's invoices turn
+the hyphen in invoice numbers into NUL: better visibly missing than silently gone).
 
 ## Config
 
@@ -54,7 +107,8 @@ Claude ──/mcp + warden token──► mailbox ──IMAP (app-specific passw
 | `WARDEN_URL` | warden's origin, the tokens' issuer |
 | `IMAP_USERNAME` | the iCloud address, also the From of drafts (secret) |
 | `IMAP_PASSWORD` | an app-specific password from appleid.apple.com (secret) |
-| `TIMEZONE` | for displayed dates; default UTC |
+| `TIMEZONE` | for displayed dates and the Date of drafts; default UTC |
+| `FROM_NAME` | the display name on drafts' From, e.g. `Ann Example`; default none |
 | `IMAP_ADDRESS`, `PORT` | default `imap.mail.me.com:993`, `3000` |
 
 ## Develop

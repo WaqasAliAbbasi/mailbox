@@ -13,6 +13,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-message/mail"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -52,11 +53,11 @@ func TestParseID(t *testing.T) {
 }
 
 func TestSearchQuery(t *testing.T) {
-	q, err := searchIn{Since: "2026-11-01", Limit: 500}.query()
+	q, err := searchIn{Since: "2026-11-01", Limit: 500}.query(time.UTC)
 	if err != nil || q.folder != "INBOX" || q.limit != maxLimit || q.since.Day() != 1 {
 		t.Fatalf("got %+v, %v", q, err)
 	}
-	if q, _ := (searchIn{}).query(); q.limit != defaultLimit {
+	if q, _ := (searchIn{}).query(time.UTC); q.limit != defaultLimit {
 		t.Fatalf("default limit %d", q.limit)
 	}
 	for name, in := range map[string]searchIn{
@@ -68,19 +69,22 @@ func TestSearchQuery(t *testing.T) {
 		"bad before":     {Before: "2026-13-01"},
 		"folder and all": {Folder: "Archive", AllFolders: true},
 	} {
-		if _, err := in.query(); err == nil {
+		if _, err := in.query(time.UTC); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 }
 
 func TestDraftInput(t *testing.T) {
-	d, replyTo, err := draftIn{To: []string{"Ann <ann@example.com>"}, Cc: []string{"bob@example.com"}, Subject: "Hi", Body: "x"}.draft("me@icloud.com")
+	d, replyTo, err := draftIn{To: []string{"Ann <ann@example.com>"}, Cc: []string{"bob@example.com"}, Subject: "Hi", Body: "x"}.draft(&mail.Address{Name: "Me", Address: "me@icloud.com"})
 	if err != nil || replyTo != nil || d.to[0].Address != "ann@example.com" || d.cc[0].Address != "bob@example.com" || d.from.Address != "me@icloud.com" {
 		t.Fatalf("got %+v %v %v", d, replyTo, err)
 	}
-	if _, replyTo, err := (draftIn{To: []string{"a@example.com"}, Body: "x", ReplyTo: "1:2:INBOX"}).draft("me@icloud.com"); err != nil || replyTo.uid != 2 {
+	if _, replyTo, err := (draftIn{To: []string{"a@example.com"}, Body: "x", ReplyTo: "1:2:INBOX"}).draft(&mail.Address{Address: "me@icloud.com"}); err != nil || replyTo.uid != 2 {
 		t.Fatalf("a reply needs no subject: %v %v", replyTo, err)
+	}
+	if d, replyTo, err := (draftIn{Body: "x", ReplyTo: "1:2:INBOX"}).draft(&mail.Address{Address: "me@icloud.com"}); err != nil || replyTo == nil || len(d.to) != 0 {
+		t.Fatalf("a reply needs no recipients (they come from the original): %v %v", replyTo, err)
 	}
 
 	many := make([]string, maxRecipients+1)
@@ -99,9 +103,37 @@ func TestDraftInput(t *testing.T) {
 		"huge body":         {To: []string{"a@example.com"}, Subject: "s", Body: strings.Repeat("b", maxBodyBytes+1)},
 		"bad reply_to":      {To: []string{"a@example.com"}, ReplyTo: "INBOX"},
 	} {
-		if _, _, err := in.draft("me@icloud.com"); err == nil {
+		if _, _, err := in.draft(&mail.Address{Address: "me@icloud.com"}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Days are the user's: iCloud compares SINCE and BEFORE with the UTC date, so a message at 07:28 in Hong Kong on
+// 2 Dec (23:28 UTC on 1 Dec) must still be "since 2026-12-02" and not "before 2026-12-02".
+func TestSearchDaysAreLocal(t *testing.T) {
+	hk := time.FixedZone("HKT", 8*3600)
+	q, err := searchIn{Since: "2026-12-02", Before: "2026-12-04"}.query(hk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := q.criteria()
+	if got := c.Since.Format(time.DateOnly) + " " + c.Before.Format(time.DateOnly); got != "2026-12-01 2026-12-05" {
+		t.Fatalf("IMAP range should be widened a day each way: %s", got)
+	}
+	for at, want := range map[string]bool{
+		"2026-12-01T23:28:00Z": true,  // 07:28 HKT on the 2nd
+		"2026-12-01T15:59:59Z": false, // 23:59 HKT on the 1st
+		"2026-12-03T15:59:59Z": true,  // 23:59 HKT on the 3rd
+		"2026-12-03T16:00:00Z": false, // midnight HKT on the 4th
+	} {
+		tm, _ := time.Parse(time.RFC3339, at)
+		if q.inRange(tm) != want {
+			t.Errorf("%s: inRange %v", at, !want)
+		}
+	}
+	if q, _ := (searchIn{}).query(hk); q.dated() || !q.inRange(time.Now()) {
+		t.Error("no dates should match everything")
 	}
 }
 
@@ -127,6 +159,14 @@ func TestConfig(t *testing.T) {
 	env["IMAP_PASSWORD"], env["TIMEZONE"] = "pw", "Mars/Olympus"
 	if _, err := loadConfig(get); err == nil {
 		t.Error("accepted a bad timezone")
+	}
+	env["TIMEZONE"], env["FROM_NAME"] = "", "Me Myself"
+	if c, err := loadConfig(get); err != nil || c.from.String() != `"Me Myself" <me@icloud.com>` {
+		t.Fatalf("from: %v %v", c, err)
+	}
+	env["FROM_NAME"] = "Me\r\nBcc: x@example.com"
+	if _, err := loadConfig(get); err == nil {
+		t.Error("accepted a multi-line FROM_NAME")
 	}
 }
 

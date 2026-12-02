@@ -3,8 +3,11 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 	_ "time/tzdata" // the image has no zoneinfo
+
+	"github.com/emersion/go-message/mail"
 )
 
 type config struct {
@@ -13,8 +16,9 @@ type config struct {
 	wardenURL string // the issuer, compared to `iss` exactly
 	port      string
 	imapAddr  string
-	username  string // the iCloud address, also the From of drafts
-	password  string // an app-specific password (appleid.apple.com)
+	username  string        // the iCloud address
+	from      *mail.Address // the From of drafts: username, with FROM_NAME as its display name
+	password  string        // an app-specific password (appleid.apple.com)
 	location  *time.Location
 }
 
@@ -40,6 +44,11 @@ func loadConfig(get func(string) string) (*config, error) {
 	if c.username == "" || c.password == "" {
 		return nil, fmt.Errorf("IMAP_USERNAME and IMAP_PASSWORD are required (an iCloud address and an app-specific password)")
 	}
+	name := get("FROM_NAME")
+	if strings.ContainsAny(name, "\r\n") || len(name) > 100 {
+		return nil, fmt.Errorf("FROM_NAME must be one line, at most 100 characters")
+	}
+	c.from = &mail.Address{Name: name, Address: c.username}
 	if c.location, err = time.LoadLocation(or(get("TIMEZONE"), "UTC")); err != nil {
 		return nil, fmt.Errorf("TIMEZONE: %w", err)
 	}

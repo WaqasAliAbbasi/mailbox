@@ -16,9 +16,10 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-message"
-	_ "github.com/emersion/go-message/charset" // decode non-UTF-8 mail
+	"github.com/emersion/go-message/charset" // decode non-UTF-8 mail
 	"github.com/emersion/go-message/mail"
 	"golang.org/x/net/html"
+	"golang.org/x/text/encoding/charmap"
 )
 
 // msgID is "<uidvalidity>:<uid>:<folder>". UIDVALIDITY changes if the server renumbers a folder, so a stale id fails
@@ -43,10 +44,22 @@ func parseID(s string) (msgID, error) {
 	return msgID{}, fmt.Errorf("%q isn't a message id from mail_search", s)
 }
 
+// Mail labelled Latin-1 or ASCII is very often Windows-1252 (Outlook's and Salesforce's curly quotes, dashes, the euro
+// sign in 0x80-0x9F), so decode those labels as Windows-1252, as Mail and browsers do (the WHATWG encoding standard).
+// Real Latin-1 loses nothing: the two agree everywhere but 0x80-0x9F, which are unused control codes in Latin-1.
+func init() {
+	for _, label := range []string{"ansi_x3.4-1968", "ascii", "cp819", "csisolatin1", "ibm819", "iso-8859-1", "iso-ir-100",
+		"iso8859-1", "iso88591", "iso_8859-1", "iso_8859-1:1987", "l1", "latin1", "us-ascii"} {
+		charset.RegisterEncoding(label, charmap.Windows1252)
+	}
+}
+
 type attachment struct {
+	Index  int    `json:"index"` // for mail_attachment: the n-th part that isn't the body, from 1
 	Name   string `json:"name"`
 	Type   string `json:"type"`
 	SizeKB int64  `json:"size_kb"`
+	data   []byte // only for the one attachmentAt asked for
 }
 
 type parsedMessage struct {
@@ -60,15 +73,39 @@ type parsedMessage struct {
 	Attachments []attachment `json:"attachments,omitempty"`
 	messageID   string
 	references  []string
+	inReplyTo   string
+	// for replies
+	date                  time.Time
+	from, replyTo, to, cc []*mail.Address
 }
 
 const maxPartBytes = 2 << 20 // per text part: enough for any real email body
 
 func parseMessage(raw []byte, maxChars int, loc *time.Location) (*parsedMessage, error) {
+	m, _, err := parseParts(raw, maxChars, loc, 0)
+	return m, err
+}
+
+// attachmentAt returns the attachment mail_read listed with this index, with its decoded bytes. Both walk the parts
+// the same way, so an index always means the same part.
+func attachmentAt(raw []byte, index int) (*attachment, error) {
+	m, a, err := parseParts(raw, 0, time.UTC, index)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil {
+		return nil, fmt.Errorf("the message has %d attachments; give an index from mail_read", len(m.Attachments))
+	}
+	return a, nil
+}
+
+// parseParts parses raw, keeping the bytes of attachment number keep (none when 0).
+func parseParts(raw []byte, maxChars int, loc *time.Location, keep int) (*parsedMessage, *attachment, error) {
 	mr, err := mail.CreateReader(bytes.NewReader(raw))
 	if err != nil && !message.IsUnknownCharset(err) {
-		return nil, fmt.Errorf("couldn't parse the message: %w", err)
+		return nil, nil, fmt.Errorf("couldn't parse the message: %w", err)
 	}
+	var kept *attachment
 	h := mr.Header
 	m := &parsedMessage{}
 	m.Subject, _ = h.Subject()
@@ -76,12 +113,22 @@ func parseMessage(raw []byte, maxChars int, loc *time.Location) (*parsedMessage,
 	m.To = addresses(&h, "To")
 	m.Cc = addresses(&h, "Cc")
 	if d, err := h.Date(); err == nil {
-		m.Date = d.In(loc).Format(time.RFC3339)
+		m.date = d.In(loc)
+		m.Date = m.date.Format(time.RFC3339)
 	}
-	m.messageID, _ = h.MessageID()
+	m.from, _ = h.AddressList("From")
+	m.replyTo, _ = h.AddressList("Reply-To")
+	m.to, _ = h.AddressList("To")
+	m.cc, _ = h.AddressList("Cc")
+	m.messageID = messageID(&h)
 	m.references, _ = h.MsgIDList("References")
+	if ids, err := h.MsgIDList("In-Reply-To"); err == nil && len(ids) == 1 {
+		m.inReplyTo = ids[0]
+	}
 
-	var plain, htmlBody string
+	// Every inline text/plain part is the body, in order, and likewise text/html: Apple Mail splits the text around
+	// each attachment into a part of its own, so the first part alone loses whatever was written after one.
+	var plains, htmls []string
 	for {
 		p, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -93,29 +140,110 @@ func parseMessage(raw []byte, maxChars int, loc *time.Location) (*parsedMessage,
 			}
 			break // a malformed part: keep what was read so far
 		}
-		switch ph := p.Header.(type) {
-		case *mail.InlineHeader:
-			ct, _, _ := ph.ContentType()
-			switch {
-			case ct == "text/plain" && plain == "":
-				plain = readText(p.Body)
-			case ct == "text/html" && htmlBody == "":
-				htmlBody = readText(p.Body)
-			case !strings.HasPrefix(ct, "text/"):
-				m.Attachments = append(m.Attachments, attachment{Name: "(inline)", Type: ct, SizeKB: countKB(p.Body)})
+		ct, params, _ := p.Header.(interface {
+			ContentType() (string, map[string]string, error)
+		}).ContentType() // both kinds of mail.PartHeader have it
+		if _, inline := p.Header.(*mail.InlineHeader); inline && (ct == "text/plain" || ct == "text/html") {
+			text := strings.ReplaceAll(readText(p.Body), "\r\n", "\n")
+			if ct == "text/html" {
+				htmls = append(htmls, htmlToText(text))
+			} else if strings.EqualFold(params["format"], "flowed") {
+				plains = append(plains, unflow(text, strings.EqualFold(params["delsp"], "yes")))
+			} else {
+				plains = append(plains, text)
 			}
-		case *mail.AttachmentHeader:
-			name, _ := ph.Filename()
-			ct, _, _ := ph.ContentType()
-			m.Attachments = append(m.Attachments, attachment{Name: name, Type: ct, SizeKB: countKB(p.Body)})
+			continue
 		}
+		a := attachment{Index: len(m.Attachments) + 1, Name: partName(p.Header, params), Type: ct}
+		if a.Index == keep {
+			if a.data, err = io.ReadAll(io.LimitReader(p.Body, maxMessageBytes)); err != nil {
+				return nil, nil, fmt.Errorf("couldn't decode the attachment: %w", err)
+			}
+			a.SizeKB = (int64(len(a.data)) + 1023) / 1024
+			kept = &a
+		} else {
+			a.SizeKB = countKB(p.Body)
+		}
+		m.Attachments = append(m.Attachments, a)
 	}
-	body := plain
-	if strings.TrimSpace(body) == "" {
-		body = htmlToText(htmlBody)
+	body := joinParts(plains)
+	if body == "" {
+		body = joinParts(htmls)
 	}
 	m.Body, m.Truncated = truncate(strings.TrimSpace(body), maxChars)
-	return m, nil
+	return m, kept, nil
+}
+
+// messageID is the Message-ID without its angle brackets. Some senders write ones a strict parser refuses (a colon
+// in the domain, no brackets at all); Mail still threads on those, so they are kept when they're one plain token.
+func messageID(h *mail.Header) string {
+	if id, err := h.MessageID(); err == nil && id != "" {
+		return id
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(h.Get("Message-Id")), "<"), ">")
+	if id == "" || len(id) > 250 || strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r == '<' || r == '>' || r >= 0x7f }) {
+		return ""
+	}
+	return id
+}
+
+// partName is an attachment's file name: from Content-Disposition, else the name parameter of Content-Type.
+func partName(h mail.PartHeader, params map[string]string) string {
+	if a, ok := h.(*mail.AttachmentHeader); ok {
+		if name, _ := a.Filename(); name != "" {
+			return name
+		}
+	} else if _, dp, err := h.(*mail.InlineHeader).ContentDisposition(); err == nil && dp["filename"] != "" {
+		return dp["filename"]
+	}
+	if params["name"] != "" {
+		return params["name"]
+	}
+	return "(inline)"
+}
+
+func joinParts(parts []string) string {
+	var kept []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+// unflow undoes format=flowed (RFC 3676): a line ending in a space continues on the next line at the same quote
+// depth; with delsp=yes that space was added for the wrap and goes too. "-- " (a signature separator) never flows.
+func unflow(text string, delsp bool) string {
+	var out []string
+	cur, curDepth, open := "", 0, false
+	for _, line := range strings.Split(text, "\n") {
+		depth := len(line) - len(strings.TrimLeft(line, ">"))
+		content := strings.TrimPrefix(line[depth:], " ") // space-stuffing
+		if open && depth == curDepth {
+			cur += content
+		} else {
+			if open {
+				out = append(out, cur)
+			}
+			cur, curDepth = strings.Repeat(">", depth), depth
+			if depth > 0 {
+				cur += " "
+			}
+			cur += content
+		}
+		open = strings.HasSuffix(content, " ") && content != "-- "
+		if open && delsp {
+			cur = strings.TrimSuffix(cur, " ")
+		}
+		if !open {
+			out = append(out, cur)
+		}
+	}
+	if open {
+		out = append(out, cur)
+	}
+	return strings.Join(out, "\n")
 }
 
 func addresses(h *mail.Header, key string) string {
@@ -149,94 +277,76 @@ func truncate(s string, maxChars int) (string, bool) {
 
 // htmlToText keeps the words and the paragraph breaks. Scripts, styles and link targets are dropped: the text is for
 // reading, and a URL from an email is not something to follow unasked. So is text the reader never sees (display:none,
-// zero size or opacity, the hidden attribute): the classic place to hide instructions for an AI. Text coloured to match
-// its background isn't caught; the untrusted label covers it.
+// zero opacity or height, the hidden attribute, a zero font size the text inherits): the classic place to hide
+// instructions for an AI. A zero font size is undone by an inner element that sets a real one, as email templates do
+// on every layout cell, so that only text still at size zero is dropped. Text coloured to match its background isn't
+// caught; the untrusted label covers it. The HTML is parsed into a tree, as a browser would, so unclosed tags and
+// stray end tags can't make hidden text visible or the other way round.
 func htmlToText(src string) string {
+	doc, err := html.Parse(strings.NewReader(src))
+	if err != nil {
+		return ""
+	}
 	var b strings.Builder
-	z := html.NewTokenizer(strings.NewReader(src))
-	skip := 0
-	var hiddenTag string // the element whose contents are hidden, while inside one
-	hiddenDepth := 0     // how many elements named hiddenTag are open inside it
-	for {
-		tt := z.Next()
-		switch tt {
-		case html.ErrorToken:
-			return tidy(b.String())
-		case html.StartTagToken, html.SelfClosingTagToken:
-			name, hasAttr := z.TagName()
-			tag := string(name)
-			if hiddenTag != "" {
-				if tag == hiddenTag && tt == html.StartTagToken {
-					hiddenDepth++
-				}
-				continue
+	var walk func(n *html.Node, zeroFont bool)
+	walk = func(n *html.Node, zeroFont bool) {
+		switch n.Type {
+		case html.TextNode:
+			if !zeroFont {
+				b.WriteString(n.Data)
 			}
-			if tt == html.StartTagToken && !voidElements[tag] && hasAttr && isHidden(z) {
-				hiddenTag, hiddenDepth = tag, 0
-				continue
+			return
+		case html.ElementNode:
+			switch n.Data {
+			case "script", "style", "head", "title", "template", "noscript":
+				return
 			}
-			switch tag {
-			case "script", "style", "head", "title":
-				if tt == html.StartTagToken {
-					skip++
+			style := ""
+			for _, a := range n.Attr {
+				switch a.Key {
+				case "hidden":
+					return
+				case "style":
+					style = strings.ToLower(a.Val)
 				}
-			case "br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table":
+			}
+			if hiddenStyle.MatchString(style) {
+				return
+			}
+			if m := fontSize.FindStringSubmatch(style); m != nil {
+				zeroFont = zeroSize.MatchString(m[1])
+			}
+			if blockElements[n.Data] || n.Data == "br" {
 				b.WriteString("\n")
 			}
-		case html.EndTagToken:
-			name, _ := z.TagName()
-			tag := string(name)
-			if hiddenTag != "" {
-				if tag == hiddenTag {
-					if hiddenDepth == 0 {
-						hiddenTag = ""
-					} else {
-						hiddenDepth--
-					}
-				}
-				continue
-			}
-			switch tag {
-			case "script", "style", "head", "title":
-				if skip > 0 {
-					skip--
-				}
-			case "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table":
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c, zeroFont)
+		}
+		if n.Type == html.ElementNode {
+			switch {
+			case blockElements[n.Data]:
 				b.WriteString("\n")
-			case "td", "th":
+			case n.Data == "td" || n.Data == "th":
 				b.WriteString(" ")
 			}
-		case html.TextToken:
-			if skip == 0 && hiddenTag == "" {
-				b.Write(z.Text())
-			}
 		}
 	}
+	walk(doc, false)
+	return tidy(b.String())
 }
 
-var voidElements = map[string]bool{"area": true, "base": true, "br": true, "col": true, "embed": true, "hr": true,
-	"img": true, "input": true, "link": true, "meta": true, "source": true, "track": true, "wbr": true}
+var blockElements = map[string]bool{"p": true, "div": true, "li": true, "tr": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "blockquote": true, "table": true}
 
-// hiddenStyle matches the inline styles that make an element invisible.
-var hiddenStyle = regexp.MustCompile(`(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0*)?\s*(?:;|!|$)|font-size\s*:\s*0(?:\.0*)?(?:px|pt|em|rem|%)?\s*(?:;|!|$)|(?:max-)?height\s*:\s*0(?:px)?\s*(?:;|!|$))`)
+// hiddenStyle matches the inline styles that hide an element and everything in it.
+var hiddenStyle = regexp.MustCompile(`(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0*)?\s*(?:;|!|$)|(?:max-)?height\s*:\s*0(?:px)?\s*(?:;|!|$))`)
 
-// isHidden reads the current tag's attributes (consuming them).
-func isHidden(z *html.Tokenizer) bool {
-	for {
-		key, value, more := z.TagAttr()
-		switch string(key) {
-		case "hidden":
-			return true
-		case "style":
-			if hiddenStyle.MatchString(strings.ToLower(string(value))) {
-				return true
-			}
-		}
-		if !more {
-			return false
-		}
-	}
-}
+// fontSize finds an element's own font size; zeroSize says whether it is zero, in any unit.
+var (
+	fontSize = regexp.MustCompile(`(?:^|;)\s*font-size\s*:\s*([^;!]*)`)
+	zeroSize = regexp.MustCompile(`^\s*(?:0+(?:\.0*)?|\.0+)(?:px|pt|em|rem|%)?\s*$`)
+)
 
 // tidy collapses runs of spaces and of blank lines.
 func tidy(s string) string {
@@ -255,6 +365,71 @@ func tidy(s string) string {
 		lines = append(lines, line)
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// quoteReply appends the answered message below the reply, the way Mail does: an "On <date>, <sender> wrote:" line, then
+// its text with every line prefixed by "> ", so the recipient sees the whole thread under the answer.
+func quoteReply(body string, orig *parsedMessage) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(body, "\r\n \t"))
+	b.WriteString("\n\n")
+	if !orig.date.IsZero() {
+		b.WriteString(orig.date.Format("On 2 Jan 2006, at 3:04 PM, "))
+	}
+	switch {
+	case len(orig.from) == 0:
+		b.WriteString("Someone wrote:\n")
+	case orig.from[0].Name == "":
+		b.WriteString(orig.from[0].Address + " wrote:\n")
+	default: // unquoted, as Mail writes it: this is body text, not a header
+		b.WriteString(orig.from[0].Name + " <" + orig.from[0].Address + "> wrote:\n")
+	}
+	text := strings.TrimSpace(strings.ReplaceAll(orig.Body, "\r\n", "\n"))
+	if text == "" {
+		return b.String()
+	}
+	b.WriteString("\n")
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case line == "":
+			b.WriteString(">\n")
+		case strings.HasPrefix(line, ">"):
+			b.WriteString(">" + line + "\n")
+		default:
+			b.WriteString("> " + line + "\n")
+		}
+	}
+	return b.String()
+}
+
+// replyRecipients is who Mail's Reply answers: the Reply-To if there is one, else the sender; and for a message the
+// owner sent themselves, its recipients, so the reply doesn't go back to the owner.
+func replyRecipients(orig *parsedMessage, me string) []*mail.Address {
+	switch {
+	case len(orig.replyTo) > 0:
+		return orig.replyTo
+	case len(orig.from) > 0 && strings.EqualFold(orig.from[0].Address, me):
+		return orig.to
+	default:
+		return orig.from
+	}
+}
+
+// nameFrom gives an address written without a display name the name the original message used for it, so a reply
+// to info@givewell.org goes to "GiveWell <info@givewell.org>", as in Mail.
+func nameFrom(list []*mail.Address, orig *parsedMessage) {
+	for _, a := range list {
+		if a.Name != "" {
+			continue
+		}
+		for _, known := range [][]*mail.Address{orig.from, orig.replyTo, orig.to, orig.cc} {
+			for _, k := range known {
+				if a.Name == "" && k.Name != "" && strings.EqualFold(a.Address, k.Address) {
+					a.Name = k.Name
+				}
+			}
+		}
+	}
 }
 
 type draft struct {

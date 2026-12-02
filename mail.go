@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 )
 
@@ -31,6 +33,7 @@ type mailer struct {
 	dial     func() (*imapclient.Client, error)
 	username string
 	password string
+	from     *mail.Address // the From of drafts
 	location *time.Location
 	now      func() time.Time
 	slots    chan struct{} // one per open connection
@@ -44,10 +47,14 @@ func newMailer(c *config) *mailer {
 			return imapclient.DialTLS(c.imapAddr, &imapclient.Options{
 				TLSConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
 				Dialer:    &net.Dialer{Timeout: 10 * time.Second},
+				// Subjects and names in search results come from the server's ENVELOPE, still RFC 2047-encoded: decode
+				// every charset mail_read can (go-imap alone knows only UTF-8 and Latin-1, so ISO-2022-JP stayed =?…?=).
+				WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},
 			})
 		},
 		username: c.username,
 		password: c.password,
+		from:     c.from,
 		location: c.location,
 		now:      time.Now,
 		slots:    make(chan struct{}, maxConnections),
@@ -180,6 +187,13 @@ type searchQuery struct {
 	limit                           int
 }
 
+func (q searchQuery) dated() bool { return !q.since.IsZero() || !q.before.IsZero() }
+
+// inRange reports whether a message received at t falls in the user's days.
+func (q searchQuery) inRange(t time.Time) bool {
+	return (q.since.IsZero() || !t.Before(q.since)) && (q.before.IsZero() || t.Before(q.before))
+}
+
 type summary struct {
 	ID       string    `json:"id"`
 	Folder   string    `json:"folder"`
@@ -198,8 +212,18 @@ type searchResult struct {
 	byFolder map[string]int // matches per folder, when searching them all
 }
 
+// criteria is what IMAP is asked. Its SINCE and BEFORE are whole days, and iCloud takes them as UTC days, while the user
+// means days in their own zone: so IMAP gets a day more each way, and inRange then keeps the exact span.
 func (q searchQuery) criteria() *imap.SearchCriteria {
-	criteria := &imap.SearchCriteria{Since: q.since, Before: q.before}
+	criteria := &imap.SearchCriteria{}
+	if !q.since.IsZero() {
+		y, mo, d := q.since.Date()
+		criteria.Since = time.Date(y, mo, d-1, 0, 0, 0, 0, time.UTC)
+	}
+	if !q.before.IsZero() {
+		y, mo, d := q.before.Date()
+		criteria.Before = time.Date(y, mo, d+1, 0, 0, 0, 0, time.UTC)
+	}
 	if q.text != "" {
 		criteria.Text = []string{q.text}
 	}
@@ -237,7 +261,7 @@ func (m *mailer) search(ctx context.Context, q searchQuery) (searchResult, error
 			res.byFolder = map[string]int{}
 		}
 		for _, folder := range folders {
-			found, total, err := m.searchFolder(c, folder, q.criteria(), q.limit)
+			found, total, err := m.searchFolder(c, folder, q)
 			if err != nil {
 				return err
 			}
@@ -261,12 +285,13 @@ func (m *mailer) search(ctx context.Context, q searchQuery) (searchResult, error
 // ignores the sort key. INTERNALDATE is cheap to fetch for every match (iCloud: ~2 s for 7,500, five times faster than
 // the Date header) and iCloud keeps the original one on imported mail. Past maxDateSort matches, the highest UIDs
 // stand in.
-func (m *mailer) searchFolder(c *imapclient.Client, folder string, criteria *imap.SearchCriteria, limit int) ([]summary, int, error) {
+// With a date range, the INTERNALDATEs also trim IMAP's day-wider matches to the user's exact days.
+func (m *mailer) searchFolder(c *imapclient.Client, folder string, q searchQuery) ([]summary, int, error) {
 	sel, err := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
 	if err != nil {
 		return nil, 0, fmt.Errorf("couldn't open folder %q (see mail_folders): %w", folder, err)
 	}
-	data, err := c.UIDSearch(criteria, nil).Wait()
+	data, err := c.UIDSearch(q.criteria(), nil).Wait()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -277,9 +302,14 @@ func (m *mailer) searchFolder(c *imapclient.Client, folder string, criteria *ima
 	}
 	slices.Sort(uids)
 	uids = uids[max(0, len(uids)-maxDateSort):]
-	if len(uids) > limit {
-		if uids, err = latestReceived(c, uids, limit); err != nil {
+	if len(uids) > q.limit || q.dated() {
+		var outside int
+		if uids, outside, err = latestReceived(c, uids, q); err != nil {
 			return nil, 0, err
+		}
+		total -= outside
+		if len(uids) == 0 {
+			return nil, total, nil
 		}
 	}
 	msgs, err := c.Fetch(imap.UIDSetNum(uids...), &imap.FetchOptions{UID: true, Envelope: true, Flags: true, RFC822Size: true, InternalDate: true}).Collect()
@@ -309,18 +339,20 @@ func (m *mailer) searchFolder(c *imapclient.Client, folder string, criteria *ima
 
 const maxDateSort = 20_000 // more wouldn't fit in the call's time
 
-// latestReceived returns the `limit` UIDs among uids received last.
-func latestReceived(c *imapclient.Client, uids []imap.UID, limit int) ([]imap.UID, error) {
+// latestReceived returns the q.limit UIDs among uids received last within q's days, and how many fell outside them.
+func latestReceived(c *imapclient.Client, uids []imap.UID, q searchQuery) ([]imap.UID, int, error) {
 	msgs, err := c.Fetch(imap.UIDSetNum(uids...), &imap.FetchOptions{UID: true, InternalDate: true}).Collect()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	n := len(msgs)
+	msgs = slices.DeleteFunc(msgs, func(m *imapclient.FetchMessageBuffer) bool { return !q.inRange(m.InternalDate) })
 	slices.SortStableFunc(msgs, func(a, b *imapclient.FetchMessageBuffer) int { return b.InternalDate.Compare(a.InternalDate) })
-	out := make([]imap.UID, 0, limit)
-	for _, msg := range msgs[:min(len(msgs), limit)] {
+	out := make([]imap.UID, 0, q.limit)
+	for _, msg := range msgs[:min(len(msgs), q.limit)] {
 		out = append(out, msg.UID)
 	}
-	return out, nil
+	return out, n - len(msgs), nil
 }
 
 func formatAddresses(list []imap.Address) string {
@@ -343,6 +375,20 @@ func (m *mailer) read(ctx context.Context, id msgID, maxChars int) (*parsedMessa
 		return err
 	})
 	return msg, err
+}
+
+// attachment fetches a message and returns its attachment number index, decoded.
+func (m *mailer) attachment(ctx context.Context, id msgID, index int) (*attachment, error) {
+	var a *attachment
+	err := m.session(ctx, func(c *imapclient.Client) error {
+		raw, err := fetchRaw(c, id)
+		if err != nil {
+			return err
+		}
+		a, err = attachmentAt(raw, index)
+		return err
+	})
+	return a, err
 }
 
 // fetchRaw opens id's folder read-only and fetches the whole message with BODY.PEEK (so it stays unread).
@@ -373,7 +419,8 @@ func fetchRaw(c *imapclient.Client, id msgID) ([]byte, error) {
 }
 
 // saveDraft appends d to the Drafts folder. Nothing is sent: the user sends it from Mail.
-func (m *mailer) saveDraft(ctx context.Context, d draft, replyTo *msgID) (string, string, error) {
+// For a reply it fills in what Mail would: recipients when none were given, their names, the subject and the quote.
+func (m *mailer) saveDraft(ctx context.Context, d *draft, replyTo *msgID) (string, string, error) {
 	var id, folder string
 	err := m.session(ctx, func(c *imapclient.Client) error {
 		if replyTo != nil {
@@ -381,7 +428,7 @@ func (m *mailer) saveDraft(ctx context.Context, d draft, replyTo *msgID) (string
 			if err != nil {
 				return err
 			}
-			orig, err := parseMessage(raw, 0, m.location)
+			orig, err := parseMessage(raw, maxMaxChars, m.location)
 			if err != nil {
 				return err
 			}
@@ -389,6 +436,18 @@ func (m *mailer) saveDraft(ctx context.Context, d draft, replyTo *msgID) (string
 				return errors.New("the message being answered has no Message-ID, so a reply can't be threaded; draft it without reply_to")
 			}
 			d.inReplyTo, d.references = orig.messageID, orig.references
+			if len(d.references) == 0 && orig.inReplyTo != "" {
+				d.references = []string{orig.inReplyTo} // RFC 5322 3.6.4: the parent's In-Reply-To stands in
+			}
+			if len(d.to) == 0 {
+				d.to = replyRecipients(orig, m.from.Address)
+				if len(d.to) == 0 {
+					return errors.New("the message being answered has no sender address to reply to; give to")
+				}
+			}
+			nameFrom(d.to, orig)
+			nameFrom(d.cc, orig)
+			d.body = quoteReply(d.body, orig)
 			if d.subject == "" {
 				d.subject = orig.Subject
 				if !strings.HasPrefix(strings.ToLower(d.subject), "re:") {
@@ -396,7 +455,7 @@ func (m *mailer) saveDraft(ctx context.Context, d draft, replyTo *msgID) (string
 				}
 			}
 		}
-		raw, err := compose(d, m.now())
+		raw, err := compose(*d, m.now().In(m.location))
 		if err != nil {
 			return err
 		}

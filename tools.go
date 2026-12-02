@@ -62,7 +62,7 @@ func newServer(m *mailer) *mcp.Server {
 		Description: "Find messages in one folder (or in all of them, except Trash and Junk), newest first. All the given conditions must match. Returns ids for mail_read, plus how many matched in all.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &no},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, searchOut, error) {
-		q, err := in.query()
+		q, err := in.query(m.location)
 		if err != nil {
 			return nil, searchOut{}, err
 		}
@@ -72,7 +72,7 @@ func newServer(m *mailer) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "mail_read",
-		Description: "One message: headers, the text of its body (HTML turned into text), and its attachments by name and size (their contents aren't read). Doesn't mark it read.",
+		Description: "One message: headers, the text of its body (HTML turned into text), and its attachments by index, name, type and size (read one with mail_attachment). Doesn't mark it read.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &no},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, readOut, error) {
 		id, err := parseID(in.ID)
@@ -91,18 +91,37 @@ func newServer(m *mailer) *mcp.Server {
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
+		Name:        "mail_attachment",
+		Description: "Read one attachment of a message, by the index mail_read gives it. Images (photos, scans, screenshots) come back as images to look at. PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), calendar invitations, text, CSV, HTML and forwarded emails come back as their text, a page of max_chars at a time: pass next_start as start for the rest. Zip archives, old .doc files and e-books can't be read. A scanned PDF has no text to read.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &no},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in attachmentIn) (*mcp.CallToolResult, any, error) {
+		id, err := parseID(in.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if in.Index < 1 {
+			return nil, nil, errors.New("give the attachment's index from mail_read (1 for the first)")
+		}
+		a, err := m.attachment(ctx, id, in.Index)
+		if err != nil {
+			return nil, nil, err
+		}
+		return readAttachment(a, in)
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
 		Name:        "mail_draft",
-		Description: "Save a plain-text draft to the Drafts folder. Nothing is sent: the user reviews and sends it from Mail. With reply_to, it's threaded as a reply to that message (subject defaults to Re: theirs).",
+		Description: "Save a plain-text draft to the Drafts folder. Nothing is sent: the user reviews and sends it from Mail. With reply_to, it's threaded as a reply to that message (subject defaults to Re: theirs) and the message is quoted below the body, as Mail does: write only the new text, and leave out to unless it should go to someone other than the sender (or their Reply-To).",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &no, OpenWorldHint: &no},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in draftIn) (*mcp.CallToolResult, draftOut, error) {
 		if err := requireScope(req, scopeWrite); err != nil {
 			return nil, draftOut{}, err
 		}
-		d, replyTo, err := in.draft(m.username)
+		d, replyTo, err := in.draft(m.from)
 		if err != nil {
 			return nil, draftOut{}, err
 		}
-		id, folder, err := m.saveDraft(ctx, d, replyTo)
+		id, folder, err := m.saveDraft(ctx, &d, replyTo)
 		if err != nil {
 			return nil, draftOut{}, err
 		}
@@ -167,12 +186,12 @@ type foldersOut struct {
 type searchIn struct {
 	Folder      string `json:"folder,omitempty" jsonschema:"the folder to search (default INBOX); see mail_folders"`
 	AllFolders  bool   `json:"all_folders,omitempty" jsonschema:"search every folder except Trash and Junk instead of one (slower: a few seconds)"`
-	Text        string `json:"text,omitempty" jsonschema:"words anywhere in the message, headers or body"`
+	Text        string `json:"text,omitempty" jsonschema:"words anywhere in the message, headers or body. iCloud matches each word on its own and loosely (\"change email\" also finds \"Email address changed\"): not a phrase, so check what comes back"`
 	From        string `json:"from,omitempty" jsonschema:"part of the sender's name or address"`
 	To          string `json:"to,omitempty" jsonschema:"part of a recipient's name or address"`
-	Subject     string `json:"subject,omitempty" jsonschema:"part of the subject"`
-	Since       string `json:"since,omitempty" jsonschema:"received on or after this day, YYYY-MM-DD"`
-	Before      string `json:"before,omitempty" jsonschema:"received before this day, YYYY-MM-DD"`
+	Subject     string `json:"subject,omitempty" jsonschema:"words in the subject, matched like text: each on its own and loosely, not as a phrase"`
+	Since       string `json:"since,omitempty" jsonschema:"received on or after this day, YYYY-MM-DD, in the user's time zone"`
+	Before      string `json:"before,omitempty" jsonschema:"received before this day, YYYY-MM-DD, in the user's time zone"`
 	UnreadOnly  bool   `json:"unread_only,omitempty" jsonschema:"only unread messages"`
 	FlaggedOnly bool   `json:"flagged_only,omitempty" jsonschema:"only flagged messages"`
 	Limit       int    `json:"limit,omitempty" jsonschema:"how many of the newest matches to return (default 20, at most 50)"`
@@ -185,7 +204,7 @@ type searchOut struct {
 	Note     string         `json:"note"`
 }
 
-func (in searchIn) query() (searchQuery, error) {
+func (in searchIn) query(loc *time.Location) (searchQuery, error) {
 	if in.AllFolders && in.Folder != "" {
 		return searchQuery{}, errors.New("give a folder or all_folders, not both")
 	}
@@ -201,10 +220,10 @@ func (in searchIn) query() (searchQuery, error) {
 	}
 	q.limit = min(q.limit, maxLimit)
 	var err error
-	if q.since, err = day(in.Since); err != nil {
+	if q.since, err = day(in.Since, loc); err != nil {
 		return q, err
 	}
-	q.before, err = day(in.Before)
+	q.before, err = day(in.Before, loc)
 	return q, err
 }
 
@@ -220,11 +239,12 @@ func plainText(v string) error {
 	return nil
 }
 
-func day(v string) (time.Time, error) {
+// day is the start of a day in the user's time zone.
+func day(v string, loc *time.Location) (time.Time, error) {
 	if v == "" {
 		return time.Time{}, nil
 	}
-	t, err := time.Parse(time.DateOnly, v)
+	t, err := time.ParseInLocation(time.DateOnly, v, loc)
 	if err != nil {
 		return t, fmt.Errorf("%q isn't a day like 2026-11-30", v)
 	}
@@ -236,23 +256,80 @@ type readIn struct {
 	MaxChars int    `json:"max_chars,omitempty" jsonschema:"cut the body after this many characters (default 20000, at most 100000)"`
 }
 
+type attachmentIn struct {
+	ID       string `json:"id" jsonschema:"a message id from mail_search"`
+	Index    int    `json:"index" jsonschema:"the attachment's index, as mail_read lists it"`
+	Start    int    `json:"start,omitempty" jsonschema:"for text: the character to start from (next_start of the page before)"`
+	MaxChars int    `json:"max_chars,omitempty" jsonschema:"for text: characters per page (default 20000, at most 100000)"`
+}
+
+type attachmentOut struct {
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	SizeKB    int64  `json:"size_kb"`
+	Text      string `json:"text,omitempty"`
+	NextStart int    `json:"next_start,omitempty"` // where the next page starts, when there's more
+	Note      string `json:"note"`
+}
+
+// readAttachment turns an attachment into what Claude reads: a JSON description with its text, and the image itself
+// for an image.
+func readAttachment(a *attachment, in attachmentIn) (*mcp.CallToolResult, any, error) {
+	out := attachmentOut{Name: a.Name, Type: a.Type, SizeKB: a.SizeKB, Note: untrusted}
+	kind := sniffKind(a.Name, a.Type, a.data)
+	var image *mcp.ImageContent
+	switch kind {
+	case "":
+		return nil, nil, fmt.Errorf("%s (%s) is a kind of file that can't be read here", a.Name, a.Type)
+	case "image":
+		data, mime, err := imageForClaude(a.data)
+		if err != nil {
+			return nil, nil, err
+		}
+		image = &mcp.ImageContent{Data: data, MIMEType: mime}
+		out.Note = "The image follows. " + untrusted
+	default:
+		text, err := extractText(kind, a.data)
+		if err != nil {
+			return nil, nil, err
+		}
+		maxChars := in.MaxChars
+		if maxChars <= 0 {
+			maxChars = defaultMaxChars
+		}
+		out.Text, out.NextStart = pageOf(text, max(in.Start, 0), min(maxChars, maxMaxChars))
+		if out.Text == "" && in.Start > 0 {
+			return nil, nil, fmt.Errorf("start %d is past the end of the text", in.Start)
+		}
+	}
+	desc, err := json.Marshal(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(desc)}}}
+	if image != nil {
+		res.Content = append(res.Content, image)
+	}
+	return res, nil, nil
+}
+
 type readOut struct {
 	Note    string         `json:"note"`
 	Message *parsedMessage `json:"message"`
 }
 
 type draftIn struct {
-	To      []string `json:"to" jsonschema:"recipients, like \"Name <name@example.com>\" or just the address"`
+	To      []string `json:"to,omitempty" jsonschema:"recipients, like \"Name <name@example.com>\" or just the address; with reply_to, defaults to whom Mail's Reply would answer (the Reply-To, else the sender)"`
 	Cc      []string `json:"cc,omitempty" jsonschema:"copied recipients"`
 	Subject string   `json:"subject,omitempty" jsonschema:"the subject (with reply_to, defaults to Re: the original's)"`
 	Body    string   `json:"body" jsonschema:"the message, plain text"`
 	ReplyTo string   `json:"reply_to,omitempty" jsonschema:"id of the message this answers, to thread the draft as a reply"`
 }
 
-func (in draftIn) draft(from string) (draft, *msgID, error) {
-	d := draft{from: &mail.Address{Address: from}, subject: in.Subject, body: in.Body}
-	if len(in.To)+len(in.Cc) == 0 || len(in.To)+len(in.Cc) > maxRecipients {
-		return d, nil, fmt.Errorf("give 1 to %d recipients", maxRecipients)
+func (in draftIn) draft(from *mail.Address) (draft, *msgID, error) {
+	d := draft{from: from, subject: in.Subject, body: in.Body}
+	if len(in.To)+len(in.Cc) > maxRecipients {
+		return d, nil, fmt.Errorf("give at most %d recipients", maxRecipients)
 	}
 	for _, list := range []struct {
 		in  []string
@@ -266,7 +343,7 @@ func (in draftIn) draft(from string) (draft, *msgID, error) {
 			*list.out = append(*list.out, addr)
 		}
 	}
-	if len(d.to) == 0 {
+	if len(d.to) == 0 && in.ReplyTo == "" {
 		return d, nil, errors.New("give at least one recipient in to")
 	}
 	if strings.ContainsAny(in.Subject, "\r\n") || len(in.Subject) > 500 {
@@ -346,6 +423,7 @@ func auditLog(next mcp.MethodHandler) mcp.MethodHandler {
 func touched(raw json.RawMessage) []any {
 	var args struct {
 		ID         string          `json:"id"`
+		Index      int             `json:"index"`
 		ReplyTo    string          `json:"reply_to"`
 		Folder     string          `json:"folder"`
 		AllFolders bool            `json:"all_folders"`
@@ -361,6 +439,9 @@ func touched(raw json.RawMessage) []any {
 	add := func(key string, value any) { out = append(out, key, value) }
 	if args.ID != "" {
 		add("id", args.ID)
+	}
+	if args.Index != 0 {
+		add("attachment", args.Index)
 	}
 	if args.ReplyTo != "" {
 		add("reply_to", args.ReplyTo)
