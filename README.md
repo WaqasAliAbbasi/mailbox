@@ -3,6 +3,8 @@
 The owner's iCloud Mail as an MCP server for Claude: search, read, save drafts, move and flag. It can't send mail
 and can't permanently delete anything.
 
+![Claude connects to mailbox over MCP and mailbox to iCloud Mail over IMAP; its tools can read, draft, move and flag, but not send or delete.](docs/cover.png)
+
 ```
 Claude ──/mcp + warden token──► mailbox ──IMAP (app-specific password)──► imap.mail.me.com
 ```
