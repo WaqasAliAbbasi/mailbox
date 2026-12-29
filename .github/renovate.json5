@@ -1,8 +1,8 @@
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
-  // Shared across my repos (hub's .github/renovate-preset.json5): weekly, grouped,
-  // actions pinned, hub.yml's images kept current. Everything but majors merges
-  // itself once the tests pass, which deploys to production. The Dockerfile's base images are pinned by digest,
+  // Shared across my repos (hub's .github/renovate-preset.json5): monthly, grouped,
+  // actions pinned, hub.yml's images kept current. Everything merges itself
+  // once the tests pass, which deploys to production. The Dockerfile's base images are pinned by digest,
   // and Renovate keeps those digests current.
   extends: ["github>WaqasAliAbbasi/hub//.github/renovate-preset.json5"],
 }

@@ -19,3 +19,28 @@ jobs:
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test -race ./...
+
+  # The tests don't use the image, and a deploy that starts and then breaks isn't rolled
+  # back: so start it here first, before Renovate merges or a push deploys.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: docker build --build-arg GIT_SHA=ci -t mailbox:ci .
+      - name: Smoke test
+        run: |
+          trap 'docker logs smoke' ERR
+          # As hub.yml runs it, with stand-ins for the secrets: iCloud and warden are only
+          # contacted by a tool call.
+          docker run -d --name smoke -p 8080:3000 -m 128m --read-only --user 65532:65532 \
+            -e PUBLIC_URL=https://mailbox.example -e WARDEN_URL=https://warden.example -e TIMEZONE=Asia/Hong_Kong \
+            -e IMAP_USERNAME=ci@example.com -e IMAP_PASSWORD=ci \
+            mailbox:ci
+          for _ in $(seq 1 30); do
+            sha=$(curl -fs http://localhost:8080/health | jq -r .sha || true)
+            [ "$sha" = ci ] && break
+            sleep 1
+          done
+          test "$sha" = ci
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8080/mcp)" = 401
