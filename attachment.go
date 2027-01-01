@@ -134,7 +134,7 @@ var errPDF = errors.New("the PDF couldn't be read: its structure is something th
 // pdfMu lets one PDF be read at a time: each reader process may take up to pdfChildMemory.
 var pdfMu sync.Mutex
 
-// pdfText reads a PDF in a process of its own. The reader can loop forever (a page tree that contains itself),
+// pdfText reads a PDF in a process of its own. The reader can loop forever (a page tree that claims trillions of pages),
 // recurse until the stack overflows, or inflate a stream without limit, none of which recover can catch: here they
 // end that process, by the time limit, its own memory watchdog, or the kernel (which kills it first, by its
 // oom_score_adj), and the server carries on. The process gets no environment, so not the IMAP password.

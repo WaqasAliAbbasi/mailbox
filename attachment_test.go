@@ -127,14 +127,14 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// A page tree that contains itself sends the PDF reader round forever. It runs in a process of its own, so the read
-// fails in time and the server is unharmed.
+// A page tree that claims trillions of pages keeps the PDF reader looking for them. It runs in a process of its own, so
+// the read fails in time and the server is unharmed.
 func TestPDFThatNeverEnds(t *testing.T) {
-	cyclic := pdfOf("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [2 0 R] /Count 2 >>")
+	endless := pdfOf("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 9000000000000 >>")
 	defer func(d time.Duration) { pdfTimeout = d }(pdfTimeout)
 	pdfTimeout = 2 * time.Second
 	start := time.Now()
-	_, err := extractText("pdf", cyclic)
+	_, err := extractText("pdf", endless)
 	if err == nil || !strings.Contains(err.Error(), "too long") || time.Since(start) > 10*time.Second {
 		t.Fatalf("got %v after %s", err, time.Since(start))
 	}
